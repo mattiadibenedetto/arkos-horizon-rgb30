@@ -12,13 +12,13 @@ on:
         required: false
         default: "audio,horizon-extras"
       build_profile:
-        description: "Cargo profile (release = thin LTO / best FPS, fast = quicker build)"
+        description: "Cargo profile (fast = -O3 ~10 min, release = -O3 + thin LTO ~25 min)"
         required: false
-        default: "release"
+        default: "fast"
         type: choice
         options:
-          - release
           - fast
+          - release
 
 jobs:
   build-rgb30-arm64:
@@ -42,7 +42,7 @@ jobs:
       - name: Cross-compile inside Ubuntu 18.04 (GLIBC 2.27 <= ArkOS 2.0 GLIBC 2.30)
         env:
           HORIZON_FEATURES: ${{ inputs.features || 'audio,horizon-extras' }}
-          BUILD_PROFILE: ${{ inputs.build_profile || 'release' }}
+          BUILD_PROFILE: ${{ inputs.build_profile || 'fast' }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -82,7 +82,16 @@ jobs:
           export PATH="/usr/local/bin:$PATH"
           aarch64-linux-gnu-gcc --version
 
-          # 3. Install exact Rust toolchain pinned by Horizon
+          # 3. Provide gettid() syscall shim (added to glibc in 2.30, missing in 2.27 sysroot)
+          cat <<'SHIM' > /tmp/gettid_shim.c
+          #define _GNU_SOURCE
+          #include <sys/syscall.h>
+          #include <unistd.h>
+          pid_t gettid(void) { return (pid_t)syscall(SYS_gettid); }
+          SHIM
+          aarch64-linux-gnu-gcc -O2 -fPIC -c /tmp/gettid_shim.c -o /tmp/gettid_shim.o
+
+          # 4. Install exact Rust toolchain pinned by Horizon
           RUST_VER="$(tr -d '[:space:]' < tools/ci/rust-version 2>/dev/null || echo stable)"
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
             sh -s -- -y --profile minimal --default-toolchain "$RUST_VER"
@@ -91,12 +100,12 @@ jobs:
           rustc --version
           cargo --version
 
-          # 4. Cross-compilation environment (RUSTFLAGS scoped to aarch64 target only)
+          # 5. Cross-compilation environment (RUSTFLAGS scoped to aarch64 target only)
           export TARGET="aarch64-unknown-linux-gnu"
           export CARGO_INCREMENTAL=0
           export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"
           export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR="aarch64-linux-gnu-ar"
-          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=cortex-a55 -C link-arg=-L/usr/lib/aarch64-linux-gnu -C link-arg=-Wl,-rpath-link,/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu -C link-arg=-Wl,--as-needed -C link-arg=-Wl,-O1"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=cortex-a55 -C link-arg=/tmp/gettid_shim.o -C link-arg=-L/usr/lib/aarch64-linux-gnu -C link-arg=-Wl,-rpath-link,/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu -C link-arg=-Wl,--as-needed -C link-arg=-Wl,-O1"
           export CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc"
           export CXX_aarch64_unknown_linux_gnu="aarch64-linux-gnu-g++"
           export AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar"
@@ -105,17 +114,30 @@ jobs:
           export PKG_CONFIG_LIBDIR="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
           unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
 
-          # Verify arm64 ALSA pkg-config resolves cleanly before starting long build
+          # Verify arm64 ALSA pkg-config and gettid link BEFORE starting full build
           pkg-config --cflags --libs alsa
+          cat <<'TESTRS' > /tmp/link_test.rs
+          extern "C" { fn gettid() -> i32; }
+          fn main() { println!("tid={}", unsafe { gettid() }); }
+          TESTRS
+          rustc --target "$TARGET" \
+            -C linker=aarch64-linux-gnu-gcc \
+            -C target-cpu=cortex-a55 \
+            -C link-arg=/tmp/gettid_shim.o \
+            -C link-arg=-L/usr/lib/aarch64-linux-gnu \
+            -C link-arg=-Wl,-rpath-link,/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu \
+            -C link-arg=-Wl,--as-needed \
+            /tmp/link_test.rs -o /tmp/link_test
+          rm -f /tmp/link_test /tmp/link_test.rs
 
-          PROFILE_ARGS=(--release)
-          OUT_SUBDIR="release"
-          if [ "$BUILD_PROFILE" = "fast" ]; then
-            PROFILE_ARGS=(--profile fast)
-            OUT_SUBDIR="fast"
+          PROFILE_ARGS=(--profile fast)
+          OUT_SUBDIR="fast"
+          if [ "$BUILD_PROFILE" = "release" ]; then
+            PROFILE_ARGS=(--release)
+            OUT_SUBDIR="release"
           fi
 
-          echo "=== Building horizon-game (horizon-client) for $TARGET [$HORIZON_FEATURES] ==="
+          echo "=== Building horizon-game (horizon-client) for $TARGET [$HORIZON_FEATURES] ($OUT_SUBDIR) ==="
           cargo build \
             --locked \
             "${PROFILE_ARGS[@]}" \
@@ -125,21 +147,12 @@ jobs:
             --no-default-features \
             --features "$HORIZON_FEATURES"
 
-          echo "=== Building horizon-prepare for $TARGET ==="
-          cargo build \
-            --locked \
-            "${PROFILE_ARGS[@]}" \
-            --target "$TARGET" \
-            -p horizon-prepare \
-            --bin horizon-prepare
-
           cp -f "target/$TARGET/$OUT_SUBDIR/horizon-client" /dist/horizon
-          cp -f "target/$TARGET/$OUT_SUBDIR/horizon-prepare" /dist/horizon-prepare
-          aarch64-linux-gnu-strip --strip-unneeded /dist/horizon /dist/horizon-prepare
+          aarch64-linux-gnu-strip --strip-unneeded /dist/horizon
 
           echo "=== Verifying ELF architecture & max GLIBC version (must be <= 2.30 for ArkOS 2.0) ==="
           aarch64-linux-gnu-readelf -h /dist/horizon | grep -E 'Class:|Machine:'
-          ls -lh /dist/horizon /dist/horizon-prepare
+          ls -lh /dist/horizon
           MAX_GLIBC="$(aarch64-linux-gnu-readelf -V /dist/horizon | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)"
           echo "Max GLIBC symbol required by horizon: ${MAX_GLIBC:-none}"
           EOF
@@ -159,7 +172,7 @@ jobs:
       - name: Package horizon-rgb30-aarch64.tar.gz
         run: |
           cd dist
-          tar -czf horizon-rgb30-aarch64.tar.gz horizon horizon-prepare
+          tar -czf horizon-rgb30-aarch64.tar.gz horizon
           sha256sum horizon-rgb30-aarch64.tar.gz > horizon-rgb30-aarch64.tar.gz.sha256
           ls -lh horizon-rgb30-aarch64.tar.gz
 
