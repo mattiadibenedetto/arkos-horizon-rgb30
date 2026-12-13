@@ -12,7 +12,7 @@ on:
         required: false
         default: "audio,horizon-extras"
       build_profile:
-        description: "Cargo profile (release = thin LTO, fast = quicker build)"
+        description: "Cargo profile (release = thin LTO / best FPS, fast = quicker build)"
         required: false
         default: "release"
         type: choice
@@ -29,7 +29,7 @@ jobs:
     steps:
       - name: Free extra runner disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet || true
           df -h
 
       - name: Clone Horizon (${{ inputs.horizon_ref || 'launcher@0.2.109' }})
@@ -44,101 +44,117 @@ jobs:
           HORIZON_FEATURES: ${{ inputs.features || 'audio,horizon-extras' }}
           BUILD_PROFILE: ${{ inputs.build_profile || 'release' }}
         run: |
-          mkdir -p dist cargo-cache rustup-cache
+          set -euo pipefail
+          mkdir -p dist
+
+          cat <<'EOF' > "$PWD/build_in_docker.sh"
+          #!/usr/bin/env bash
+          set -euxo pipefail
+
+          export DEBIAN_FRONTEND=noninteractive
+
+          # 1. Enable arm64 multiarch against Ubuntu 18.04 ports (GLIBC 2.27 <= ArkOS 2.0 GLIBC 2.30)
+          dpkg --add-architecture arm64
+          sed -i -E 's|^deb (http://(archive|security)\.ubuntu\.com)|deb [arch=amd64] \1|g' /etc/apt/sources.list
+          cat <<'APT' > /etc/apt/sources.list.d/arm64-ports.list
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports bionic main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports bionic-updates main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports bionic-backports main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports bionic-security main restricted universe multiverse
+          APT
+
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            git \
+            pkg-config \
+            gcc-8-aarch64-linux-gnu \
+            g++-8-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            libasound2-dev:arm64 \
+            libudev-dev:arm64
+
+          # 2. Point standard cross-compiler names to GCC 8 (C11/C++17 + GLIBC 2.27)
+          ln -sf /usr/bin/aarch64-linux-gnu-gcc-8 /usr/local/bin/aarch64-linux-gnu-gcc
+          ln -sf /usr/bin/aarch64-linux-gnu-g++-8 /usr/local/bin/aarch64-linux-gnu-g++
+          export PATH="/usr/local/bin:$PATH"
+          aarch64-linux-gnu-gcc --version
+
+          # 3. Install exact Rust toolchain pinned by Horizon
+          RUST_VER="$(tr -d '[:space:]' < tools/ci/rust-version 2>/dev/null || echo stable)"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain "$RUST_VER"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-unknown-linux-gnu
+          rustc --version
+          cargo --version
+
+          # 4. Cross-compilation environment (RUSTFLAGS scoped to aarch64 target only)
+          export TARGET="aarch64-unknown-linux-gnu"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR="aarch64-linux-gnu-ar"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=cortex-a55 -C link-arg=-L/usr/lib/aarch64-linux-gnu -C link-arg=-Wl,-rpath-link,/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu -C link-arg=-Wl,--as-needed -C link-arg=-Wl,-O1"
+          export CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc"
+          export CXX_aarch64_unknown_linux_gnu="aarch64-linux-gnu-g++"
+          export AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar"
+          export PKG_CONFIG_ALLOW_CROSS=1
+          export PKG_CONFIG_PATH="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
+          export PKG_CONFIG_LIBDIR="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
+          unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
+
+          # Verify arm64 ALSA pkg-config resolves cleanly before starting long build
+          pkg-config --cflags --libs alsa
+
+          PROFILE_ARGS=(--release)
+          OUT_SUBDIR="release"
+          if [ "$BUILD_PROFILE" = "fast" ]; then
+            PROFILE_ARGS=(--profile fast)
+            OUT_SUBDIR="fast"
+          fi
+
+          echo "=== Building horizon-game (horizon-client) for $TARGET [$HORIZON_FEATURES] ==="
+          cargo build \
+            --locked \
+            "${PROFILE_ARGS[@]}" \
+            --target "$TARGET" \
+            -p horizon-game \
+            --bin horizon-client \
+            --no-default-features \
+            --features "$HORIZON_FEATURES"
+
+          echo "=== Building horizon-prepare for $TARGET ==="
+          cargo build \
+            --locked \
+            "${PROFILE_ARGS[@]}" \
+            --target "$TARGET" \
+            -p horizon-prepare \
+            --bin horizon-prepare
+
+          cp -f "target/$TARGET/$OUT_SUBDIR/horizon-client" /dist/horizon
+          cp -f "target/$TARGET/$OUT_SUBDIR/horizon-prepare" /dist/horizon-prepare
+          aarch64-linux-gnu-strip --strip-unneeded /dist/horizon /dist/horizon-prepare
+
+          echo "=== Verifying ELF architecture & max GLIBC version (must be <= 2.30 for ArkOS 2.0) ==="
+          aarch64-linux-gnu-readelf -h /dist/horizon | grep -E 'Class:|Machine:'
+          ls -lh /dist/horizon /dist/horizon-prepare
+          MAX_GLIBC="$(aarch64-linux-gnu-readelf -V /dist/horizon | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)"
+          echo "Max GLIBC symbol required by horizon: ${MAX_GLIBC:-none}"
+          EOF
+
+          chmod +x "$PWD/build_in_docker.sh"
+
           docker run --rm \
             -v "$PWD/horizon-src:/work" \
             -v "$PWD/dist:/dist" \
+            -v "$PWD/build_in_docker.sh:/build_in_docker.sh:ro" \
             -e HORIZON_FEATURES="$HORIZON_FEATURES" \
             -e BUILD_PROFILE="$BUILD_PROFILE" \
             -w /work \
             ubuntu:18.04 \
-            bash -euxo pipefail -c '
-              export DEBIAN_FRONTEND=noninteractive
-
-              # Enable arm64 multiarch against Ubuntu 18.04 ports (GLIBC 2.27)
-              dpkg --add-architecture arm64
-              sed -i -E "s|^deb (http://(archive|security)\.ubuntu\.com)|deb [arch=amd64] \1|g" /etc/apt/sources.list
-              printf '%s\n' \
-                "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports bionic main restricted universe multiverse" \
-                "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports bionic-updates main restricted universe multiverse" \
-                "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports bionic-security main restricted universe multiverse" \
-                > /etc/apt/sources.list.d/arm64-ports.list
-
-              apt-get update
-              apt-get install -y --no-install-recommends \
-                build-essential \
-                ca-certificates \
-                curl \
-                git \
-                pkg-config \
-                gcc-8-aarch64-linux-gnu \
-                g++-8-aarch64-linux-gnu \
-                binutils-aarch64-linux-gnu \
-                libasound2-dev:arm64 \
-                libudev-dev:arm64
-
-              # Point standard cross-compiler names to GCC 8 (C11/C++17 + GLIBC 2.27)
-              ln -sf /usr/bin/aarch64-linux-gnu-gcc-8 /usr/local/bin/aarch64-linux-gnu-gcc
-              ln -sf /usr/bin/aarch64-linux-gnu-g++-8 /usr/local/bin/aarch64-linux-gnu-g++
-              export PATH="/usr/local/bin:$PATH"
-              aarch64-linux-gnu-gcc --version | head -n 1
-
-              # Install exact Rust toolchain pinned by Horizon
-              RUST_VER=$(tr -d "[:space:]" < tools/ci/rust-version 2>/dev/null || echo "stable")
-              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | \
-                sh -s -- -y --profile minimal --default-toolchain "$RUST_VER"
-              source "$HOME/.cargo/env"
-              rustup target add aarch64-unknown-linux-gnu
-              rustc --version
-
-              # Cross-compilation environment
-              export TARGET="aarch64-unknown-linux-gnu"
-              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"
-              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR="aarch64-linux-gnu-ar"
-              export CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc"
-              export CXX_aarch64_unknown_linux_gnu="aarch64-linux-gnu-g++"
-              export AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar"
-              export PKG_CONFIG_ALLOW_CROSS=1
-              export PKG_CONFIG_PATH="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
-              export PKG_CONFIG_LIBDIR="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
-              unset CARGO_ENCODED_RUSTFLAGS
-              export RUSTFLAGS="-C target-cpu=cortex-a55 -C link-arg=-Wl,--as-needed -C link-arg=-Wl,-O1"
-
-              PROFILE_FLAG="--release"
-              OUT_SUBDIR="release"
-              if [ "$BUILD_PROFILE" = "fast" ]; then
-                PROFILE_FLAG="--profile fast"
-                OUT_SUBDIR="fast"
-              fi
-
-              echo "=== Building horizon-game (horizon-client) for $TARGET [$HORIZON_FEATURES] ==="
-              cargo build \
-                --locked \
-                $PROFILE_FLAG \
-                --target "$TARGET" \
-                -p horizon-game \
-                --bin horizon-client \
-                --no-default-features \
-                --features "$HORIZON_FEATURES"
-
-              echo "=== Building horizon-prepare for $TARGET ==="
-              cargo build \
-                --locked \
-                $PROFILE_FLAG \
-                --target "$TARGET" \
-                -p horizon-prepare \
-                --bin horizon-prepare
-
-              cp -f "target/$TARGET/$OUT_SUBDIR/horizon-client" /dist/horizon
-              cp -f "target/$TARGET/$OUT_SUBDIR/horizon-prepare" /dist/horizon-prepare
-              aarch64-linux-gnu-strip --strip-unneeded /dist/horizon /dist/horizon-prepare
-
-              echo "=== Verifying ELF architecture & max GLIBC version (must be <= 2.30 for ArkOS 2.0) ==="
-              aarch64-linux-gnu-readelf -h /dist/horizon | grep -E "Class:|Machine:"
-              ls -lh /dist/horizon /dist/horizon-prepare
-              MAX_GLIBC=$(aarch64-linux-gnu-readelf -V /dist/horizon | grep -oE "GLIBC_[0-9]+\.[0-9]+" | sort -V | tail -n 1 || true)
-              echo "Max GLIBC symbol required by horizon: ${MAX_GLIBC:-none}"
-            '
+            /build_in_docker.sh
 
       - name: Package horizon-rgb30-aarch64.tar.gz
         run: |
